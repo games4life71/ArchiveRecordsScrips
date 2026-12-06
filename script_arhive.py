@@ -97,6 +97,14 @@ def parse_row(row_html: str, cid: str, query: str) -> Result:
     )
 
 
+class SearchFailed(Exception):
+    """A search request failed; `results` holds whatever was collected before the failure."""
+
+    def __init__(self, query: str, page: int, cause: Exception, results: list[Result]) -> None:
+        super().__init__(f'search "{query}" failed on page {page}: {cause}')
+        self.results = results
+
+
 def search(query: str) -> list[Result]:
     """Return every search result (with or without files), walking through all pages."""
     results: list[Result] = []
@@ -117,7 +125,11 @@ def search(query: str) -> list[Result]:
         if total is not None:
             params["searchParams[count]"] = str(total)
 
-        data = json.loads(get(f"{API_URL}?{urllib.parse.urlencode(params)}", ajax=True))
+        try:
+            data = json.loads(get(f"{API_URL}?{urllib.parse.urlencode(params)}", ajax=True))
+        except (OSError, ValueError) as error:
+            raise SearchFailed(query, page, error, results) from error
+        
         html = (data.get("data") or {}).get("htmlResult", "")
         if not html or "empty_results" in html:
             break
@@ -149,16 +161,30 @@ def load_files(result: Result) -> Result:
     return result
 
 
-def only_with_files(results: list[Result]) -> list[Result]:
+def try_load_files(result: Result) -> tuple[Result, Exception | None]:
+    try:
+        return load_files(result), None
+    except OSError as error:
+        return result, error
+
+
+def only_with_files(results: list[Result]) -> tuple[list[Result], list[tuple[Result, Exception]]]:
+    """Return (results with files, records whose page could not be loaded)."""
     total = len(results)
     with_files: list[Result] = []
+    failed: list[tuple[Result, Exception]] = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        for done, result in enumerate(pool.map(load_files, results), 1):
-            if result.files:
+        for done, (result, error) in enumerate(pool.map(try_load_files, results), 1):
+            if error is not None:
+                failed.append((result, error))
+            elif result.files:
                 with_files.append(result)
-            print(f"\r📂 Checked {done}/{total} records, {len(with_files)} with files", end="", flush=True)
+            print(
+                f"\r📂 Checked {done}/{total} records, {len(with_files)} with files, {len(failed)} failed",
+                end="", flush=True,
+            )
     print()
-    return with_files
+    return with_files, failed
 
 
 def is_idx(filename: str) -> bool:
@@ -304,13 +330,21 @@ def main() -> None:
 
     results: list[Result] = []
     seen: set[tuple[str, str]] = set()
+    failures: list[str] = []
     for query in queries:
-        for r in search(query):
+        try:
+            found = search(query)
+        except SearchFailed as error:
+            print(f"⚠️  {error} — continuing with {len(error.results)} results collected so far")
+            failures.append(str(error))
+            found = error.results
+        for r in found:
             if (query, r.cid) not in seen:
                 seen.add((query, r.cid))
                 results.append(r)
 
-    with_files = only_with_files(results)
+    with_files, failed_records = only_with_files(results)
+    failures.extend(f"record {r.url} could not be checked: {error}" for r, error in failed_records)
 
     print()
     for r in with_files:
@@ -325,6 +359,12 @@ def main() -> None:
     if args.idx:
         print()
         download_idx(with_files, Path(__file__).resolve().parent / args.idx_dir)
+
+    if failures:
+        print(f"\n⚠️  {len(failures)} problem(s) during this run (results above may be incomplete):")
+        for failure in failures:
+            print(f"   - {failure}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
