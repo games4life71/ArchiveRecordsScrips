@@ -1,0 +1,9 @@
+# Only the scripts belong in the repository. Everything they produce
+# (CSV results, IDX folders, Pages/, PDF_Cache/, records_cache.json, ...)
+# can have any name, so ignore everything and allow back the essential files.
+/*
+
+!/.gitignore
+!/*.py
+!/requirements.txt
+!/README.md

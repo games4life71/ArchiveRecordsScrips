@@ -15,12 +15,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from html import unescape
 from pathlib import Path
+from typing import Any
 
 BASE_URL = "https://descopera.arhivelenationale.ro"
 API_URL = f"{BASE_URL}/wp-admin/admin-ajax.php"
 PDF_VIEWER_URL = f"{BASE_URL}/wp-content/themes/anr-theme/libs/pdfjs/web/viewer.html"
 PAGE_SIZE = 100
 MAX_WORKERS = 4
+# Record pages take ~2.6 s each on the server side; more parallel requests help, but stay polite.
+DEFAULT_CHECK_WORKERS = 8
+CACHE_FILE = "records_cache.json"
 
 HEADERS = {
     "User-Agent": (
@@ -105,8 +109,8 @@ class SearchFailed(Exception):
         self.results = results
 
 
-def search(query: str) -> list[Result]:
-    """Return every search result (with or without files), walking through all pages."""
+def search(query: str, max_pages: int | None = None, quiet: bool = False) -> list[Result]:
+    """Return search results (with or without files), walking through all pages or the first `max_pages`."""
     results: list[Result] = []
     total: int | None = None
     page = 1
@@ -137,15 +141,19 @@ def search(query: str) -> list[Result]:
         if total is None:
             count_match = re.search(r"data-count=['\"](\d+)['\"]", html)
             total = int(count_match.group(1)) if count_match else None
-            print(f"🔎 [{query}] {total if total is not None else '?'} results in total")
+            if not quiet:
+                print(f"🔎 [{query}] {total if total is not None else '?'} results in total")
 
         rows = list(ROW_RE.finditer(html))
         for i, row in enumerate(rows):
             end = rows[i + 1].start() if i + 1 < len(rows) else len(html)
             results.append(parse_row(html[row.end():end], row.group(1), query))
 
-        print(f"   page {page}: {len(results)}/{total or '?'}")
+        if not quiet:
+            print(f"   page {page}: {len(results)}/{total or '?'}")
         if not rows or len(rows) < PAGE_SIZE or (total is not None and len(results) >= total):
+            break
+        if max_pages is not None and page >= max_pages:
             break
         page += 1
         time.sleep(0.5)
@@ -168,27 +176,69 @@ def try_load_files(result: Result) -> tuple[Result, Exception | None]:
         return result, error
 
 
-def only_with_files(results: list[Result]) -> tuple[list[Result], list[tuple[Result, Exception]]]:
-    """Return (results with files, records whose page could not be loaded)."""
-    total = len(results)
+def load_cache(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print(f"⚠️  Ignoring unreadable cache {path.name}: {error}")
+        return {}
+
+
+def save_cache(cache: dict[str, Any], path: Path) -> None:
+    temp_path = path.with_name(path.name + ".part")
+    temp_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    temp_path.replace(path)
+
+
+def only_with_files(
+    results: list[Result], cache: dict[str, Any] | None = None, workers: int = DEFAULT_CHECK_WORKERS
+) -> tuple[list[Result], list[tuple[Result, Exception]]]:
+    """Return (results with files, records whose page could not be loaded).
+
+    Records found in `cache` (cid -> file list) are not fetched again; newly checked
+    records are added to it.
+    """
+    cache = {} if cache is None else cache
+    to_check: dict[str, Result] = {}
+    for result in results:
+        if result.cid not in cache:
+            to_check.setdefault(result.cid, result)
+
+    cached = len(results) - sum(1 for r in results if r.cid in to_check)
+    failed_cids: dict[str, Exception] = {}
+    total = len(to_check)
+    if cached:
+        print(f"📂 {cached} of {len(results)} records already checked before (cache), {total} to check")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for done, (result, error) in enumerate(pool.map(try_load_files, to_check.values()), 1):
+            if error is not None:
+                failed_cids[result.cid] = error
+            else:
+                cache[result.cid] = {"files": [list(file) for file in result.files], "checked": time.strftime("%Y-%m-%d")}
+            print(f"\r📂 Checked {done}/{total} records, {len(failed_cids)} failed", end="", flush=True)
+    if total:
+        print()
+
     with_files: list[Result] = []
     failed: list[tuple[Result, Exception]] = []
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        for done, (result, error) in enumerate(pool.map(try_load_files, results), 1):
-            if error is not None:
-                failed.append((result, error))
-            elif result.files:
-                with_files.append(result)
-            print(
-                f"\r📂 Checked {done}/{total} records, {len(with_files)} with files, {len(failed)} failed",
-                end="", flush=True,
-            )
-    print()
+    for result in results:
+        if result.cid in failed_cids:
+            failed.append((result, failed_cids[result.cid]))
+            continue
+        result.files = [(url, name) for url, name in cache[result.cid]["files"]]
+        if result.files:
+            with_files.append(result)
     return with_files, failed
 
 
 def is_idx(filename: str) -> bool:
     return re.search(r"_IDX\.pdf$", filename, re.IGNORECASE) is not None
+
+
+def has_idx(result: Result) -> bool:
+    return any(is_idx(name) for _, name in result.files)
 
 
 def safe_filename(name: str) -> str:
@@ -254,13 +304,15 @@ def write_csv(results: list[Result], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow([
-            "query", "title", "reference_code", "level", "dates", "files", "file_count", "record_url", "previews",
+            "query", "title", "reference_code", "level", "dates", "files", "file_count", "has_idx", "record_url",
+            "previews",
         ])
         for r in results:
             writer.writerow([
                 r.query, r.title, r.reference_code, r.level, r.dates,
                 " | ".join(url for url, name in r.files if not is_idx(name)),
                 len(r.files),
+                "yes" if has_idx(r) else "no",
                 r.url,
                 " | ".join(preview_url(url) for url, _ in r.files),
             ])
@@ -294,14 +346,17 @@ examples:
       download the _IDX.pdf files into a folder of your choice
 
 CSV columns:
-  query, title, reference_code, level, dates, files, file_count, record_url, previews
+  query, title, reference_code, level, dates, files, file_count, has_idx, record_url, previews
   (files = direct download links to the PDFs, without the _IDX index file;
+   has_idx = "no" for records without a name index, which must be read page by page;
    previews = links that open the PDF viewer)
 
 notes:
-  - the CSV file and the IDX folder are created next to the script;
+  - the CSV file, the IDX folder and records_cache.json are created next to the script;
   - IDX files that were already downloaded are skipped on later runs;
-  - searches with thousands of results can take tens of minutes, because
+  - records checked in an earlier run are remembered in records_cache.json and not
+    opened again; use --refresh to check them all again (e.g. to find newly scanned files);
+  - the first search with thousands of results can take tens of minutes, because
     every result has to be checked individually."""
 
 
@@ -321,7 +376,17 @@ def main() -> None:
         "--idx-dir", default="IDX", metavar="FOLDER",
         help="folder for the IDX files (default: %(default)s)",
     )
+    parser.add_argument(
+        "--refresh", action="store_true",
+        help="ignore records_cache.json and check every record page again",
+    )
+    parser.add_argument(
+        "--workers", type=int, default=DEFAULT_CHECK_WORKERS, metavar="N",
+        help="how many record pages to check at the same time (default: %(default)s)",
+    )
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
 
     queries = [q.strip() for q in args.queries if q.strip()]
     if not queries:
@@ -343,7 +408,12 @@ def main() -> None:
                 seen.add((query, r.cid))
                 results.append(r)
 
-    with_files, failed_records = only_with_files(results)
+    cache_path = Path(__file__).resolve().parent / CACHE_FILE
+    cache = {} if args.refresh else load_cache(cache_path)
+    try:
+        with_files, failed_records = only_with_files(results, cache, args.workers)
+    finally:
+        save_cache(cache, cache_path)
     failures.extend(f"record {r.url} could not be checked: {error}" for r, error in failed_records)
 
     print()
@@ -355,6 +425,9 @@ def main() -> None:
     csv_path = (Path(__file__).resolve().parent / args.output).with_suffix(".csv")
     write_csv(with_files, csv_path)
     print(f"\n🎉 {len(with_files)} of {len(results)} results have files. Saved to:\n   -> {csv_path}")
+    without_idx = sum(1 for r in with_files if not has_idx(r))
+    if without_idx:
+        print(f"📝 {without_idx} of them have no _IDX index (has_idx = no in the CSV) and must be checked by hand.")
 
     if args.idx:
         print()
