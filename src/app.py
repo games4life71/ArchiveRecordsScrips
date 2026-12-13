@@ -44,6 +44,15 @@ PATH_LABELS = {
     "records_cache": "Fișier cache cu dosarele deja verificate",
 }
 LOG_LINES = 15
+# Scripts are started through this snippet. On Windows the Stop button sends Ctrl+Break,
+# which would kill a script outright; mapping it to Ctrl+C lets the script save its caches.
+CHILD_BOOTSTRAP = (
+    "import runpy, signal, sys\n"
+    "if hasattr(signal, 'SIGBREAK'):\n"
+    "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+    "sys.argv = sys.argv[1:]\n"
+    "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+)
 
 
 # ----------------------------------------------------------------------------- config
@@ -76,7 +85,7 @@ def run_script(script: str, args: list[str], output_box) -> tuple[int, list[str]
     If Streamlit interrupts the run (Stop button, page closed), the script is stopped the
     same way as Ctrl+C in a terminal, so it still saves its caches.
     """
-    command = [sys.executable, "-u", str(SRC / script), *args]
+    command = [sys.executable, "-u", "-c", CHILD_BOOTSTRAP, str(SRC / script), *args]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
     extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
     process = subprocess.Popen(
