@@ -126,6 +126,10 @@ def main() -> None:
         help="ignore records_cache.json and check every record page again",
     )
     parser.add_argument(
+        "--cache-file", metavar="FILE",
+        help=f"file that remembers checked records (default: {CACHE_FILE} next to the script)",
+    )
+    parser.add_argument(
         "--workers", type=int, default=DEFAULT_CHECK_WORKERS, metavar="N",
         help="how many record pages to check at the same time (default: %(default)s)",
     )
@@ -171,7 +175,7 @@ def main() -> None:
                 seen.add((query, r.cid))
                 results.append(r)
 
-    cache_path = Path(__file__).resolve().parent / CACHE_FILE
+    cache_path = Path(__file__).resolve().parent / (args.cache_file or CACHE_FILE)
     cache = {} if args.refresh else load_cache(cache_path)
     try:
         with_files, failed_records = only_with_files(results, cache, args.workers)

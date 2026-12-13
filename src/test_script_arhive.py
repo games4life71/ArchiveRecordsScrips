@@ -1,9 +1,12 @@
 import csv
+import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 import archive_files
 import archive_fond as archive
+import list_fonds
 import script_arhive as cli
 import search_idx
 
@@ -162,6 +166,97 @@ class ArchiveCliTests(unittest.TestCase):
                 self.assertTrue(all(row["file_count"] == "2" for row in rows))
                 self.assertEqual(len(json.loads(cache.read_text())["1"]["files"]), 2)
                 self.assertEqual(idx.read_bytes(), b"existing index")
+
+
+class ListFondsTests(unittest.TestCase):
+    def test_fonds_sorted_by_code_number_and_saved(self):
+        county = archive.Result("8070533", "8070533", reference_code="VRANCEA")
+        children = [
+            (archive.Result("VRANCEA", "3", title="Hundred", reference_code="VN-F-00100"), False),
+            (archive.Result("VRANCEA", "2", title="No code"), False),
+            (archive.Result("VRANCEA", "1", title="Registers", reference_code="VN-F-00021"), True),
+        ]
+        with patch.object(list_fonds, "find_fond", return_value=county), \
+                patch.object(list_fonds, "node_children", return_value=children), \
+                redirect_stdout(io.StringIO()):
+            _, fonds = list_fonds.list_fonds("8070533")
+        self.assertEqual([f.cid for f in fonds], ["1", "3", "2"])
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fonds.csv"
+            list_fonds.write_csv("VRANCEA", fonds, path)
+            with path.open(encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual([r["reference_code"] for r in rows], ["VN-F-00021", "VN-F-00100", ""])
+        self.assertEqual(rows[0]["url"], "https://descopera.arhivelenationale.ro/cota/?cid=1")
+
+    def test_scan_count_skips_inventories_indexes_and_other_fonds(self):
+        def row(cid, code, level):
+            return (f"<div data-idx='{cid}' class='tblRow'><div class='tblCol_title'><a>T</a><br>"
+                    f"<b>Cota UD:</b> {code}</div><div class='tblCol_nivel'>{level}</div></div>")
+        html = (row(1, "VN-F-00021", "niv.Fond") + row(2, "VN-F-00021-3-1907-10", "niv.Dosar")
+                + row(3, "VN-F-000210-1", "niv.Dosar") + row(4, "VN-F-00021-3", "niv.Subfond"))
+        files = {
+            "1": [("u1", "VN-ID-00182.pdf"), ("u2", "VN-FD-00021_IDX.pdf")],
+            "4": [("u3", "VN-FD-00021-3-1907-010_01.PDF")],
+        }
+
+        def load(record):
+            record.files = files[record.cid]
+            return record
+
+        response = json.dumps({"data": {"htmlResult": html}})
+        with patch.object(list_fonds, "get", return_value=response), \
+                patch.object(list_fonds, "load_files", side_effect=load) as loaded:
+            self.assertEqual(list_fonds.count_scanned_records("VN-F-00021"), 2)
+        self.assertEqual(sorted(call.args[0].cid for call in loaded.call_args_list), ["1", "4"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("streamlit"), "streamlit is not installed")
+class AppRunnerTests(unittest.TestCase):
+    def setUp(self):
+        import app
+        self.app = app
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        patcher = patch.object(app, "SRC", Path(self.folder.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def script(self, body):
+        (Path(self.folder.name) / "fake.py").write_text(body, encoding="utf-8")
+
+    def test_progress_lines_replace_each_other_and_csv_path_is_found(self):
+        self.script(
+            "import sys\n"
+            "print('\\r📂 Checked 1/2', end='')\n"
+            "print('\\r📂 Checked 2/2')\n"
+            "print('Mărășești')\n"
+            "print('   -> /out/csv/Rezultate.csv')\n"
+            "sys.exit(1)\n"
+        )
+        box = unittest.mock.MagicMock()
+        code, lines = self.app.run_script("fake.py", [], box)
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ["📂 Checked 2/2", "Mărășești", "   -> /out/csv/Rezultate.csv"])
+        self.assertEqual(self.app.saved_path(lines), Path("/out/csv/Rezultate.csv"))
+
+    @unittest.skipIf(os.name == "nt", "Ctrl+C is simulated differently on Windows")
+    def test_interrupting_the_ui_stops_the_script_like_ctrl_c(self):
+        marker = Path(self.folder.name) / "saved"
+        self.script(
+            "import time\n"
+            "try:\n"
+            "    print('started', flush=True)\n"
+            "    time.sleep(30)\n"
+            "finally:\n"
+            f"    open({str(marker)!r}, 'w').close()\n"
+        )
+        box = unittest.mock.MagicMock()
+        box.code.side_effect = [None, None, RuntimeError("stop pressed")]
+        with self.assertRaises(RuntimeError):
+            self.app.run_script("fake.py", [], box)
+        self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":
