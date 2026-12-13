@@ -129,7 +129,7 @@ class ArchiveCliTests(unittest.TestCase):
                     "--idx", "--idx-dir", str(idx_dir),
                 ]
                 if mode == "fond":
-                    args.extend(["--fond", "VN-F-00021"])
+                    args.extend(["--fond-bulk", "VN-F-00021"])
                 html = (
                     "<div id='mediaFiles'>"
                     "<div class='file_item'><a href='https://example.org/register.pdf' "

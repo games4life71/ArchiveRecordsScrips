@@ -69,11 +69,11 @@ examples:
   %(prog)s "Marasesti -VN-F-00021"
       records about the place, excluding fond VN-F-00021
 
-  %(prog)s --fond VN-F-00021 --idx --idx-dir IDX_VN-F-00021
+  %(prog)s --fond-bulk VN-F-00021 --idx --idx-dir IDX_VN-F-00021
       walk every record of the fond, save those with files and download their indexes;
       then search names in them with: search_idx.py NAME --idx-dir IDX_VN-F-00021
 
-  %(prog)s --fond VN-F-00021 Marasesti Focsani
+  %(prog)s --fond-bulk VN-F-00021 Marasesti Focsani
       only the records of the fond whose title contains Marasesti or Focsani
 
   %(prog)s "PLACE NAME" --idx
@@ -100,8 +100,8 @@ notes:
   - codes are split at hyphens by the server, so "+VN-F-00021-3" is not an exact
     prefix match and may return more results than "+VN-F-00021";
   - the text search also reads the text of attached IDX files, but only some of them,
-    so "+FOND +NAME" can miss records; use --fond then search_idx.py on downloaded indexes;
-  - with --fond, TEXT is not a server search: it is matched against the record titles
+    so "+FOND +NAME" can miss records; use --fond-bulk then search_idx.py on downloaded indexes;
+  - with --fond-bulk, TEXT is not a server search: it is matched against the record titles
     (ignoring case and diacritics), and the search operators above do not apply."""
 
 
@@ -130,7 +130,7 @@ def main() -> None:
         help="how many record pages to check at the same time (default: %(default)s)",
     )
     parser.add_argument(
-        "--fond", metavar="CODE",
+        "--fond-bulk", metavar="CODE",
         help=(
             "list every record of a fond (e.g. VN-F-00021, or the numeric cid from the record URL) "
             "by walking its hierarchy instead of using the text search; TEXT then optionally keeps "
@@ -140,19 +140,19 @@ def main() -> None:
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be at least 1")
-    if args.fond is not None and not args.fond.strip():
-        parser.error("--fond must not be empty")
+    if args.fond_bulk is not None and not args.fond_bulk.strip():
+        parser.error("--fond-bulk must not be empty")
 
     queries = [q.strip() for q in args.queries if q.strip()]
-    if not queries and not args.fond:
+    if not queries and not args.fond_bulk:
         parser.print_help()
         sys.exit(1)
 
     results: list[Result] = []
     seen: set[tuple[str, str]] = set()
     failures: list[str] = []
-    if args.fond:
-        found_in_fond, fond_failures = fond_search(args.fond.strip(), queries, args.workers)
+    if args.fond_bulk:
+        found_in_fond, fond_failures = fond_search(args.fond_bulk.strip(), queries, args.workers)
         failures.extend(fond_failures)
         queries = []
         for r in found_in_fond:

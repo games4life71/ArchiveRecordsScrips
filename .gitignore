@@ -5,5 +5,10 @@
 
 !/.gitignore
 !/*.py
+!/src/
 !/requirements.txt
 !/README.md
+
+# Inside src/, keep only the code.
+/src/*
+!/src/*.py
