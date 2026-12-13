@@ -8,6 +8,7 @@
 !/src/
 !/requirements.txt
 !/README.md
+!/Porneste.bat
 
 # Inside src/, keep only the code.
 /src/*
