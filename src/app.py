@@ -9,10 +9,12 @@ app_config.json next to this file.
 """
 
 import codecs
+import csv
 import json
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,16 +26,25 @@ import pandas as pd
 import streamlit as st
 
 from archive_common import preview_url
+from list_fonds import list_counties
 
 SRC = Path(__file__).resolve().parent
 CONFIG_FILE = SRC / "app_config.json"
 DEFAULT_OUT = SRC.parent / "out"
+# Predefined layout under the Data root: config key -> path relative to the root.
+DATA_LAYOUT = {
+    "csv_dir": "CSV",
+    "idx_dir": "IDX",
+    "pages_dir": "Pages",
+    "pdf_cache_dir": "PDF_Cache",
+    "records_cache": "records_cache.json",
+    "fonds_cache": "fonds_scans_cache.json",
+    "counties_cache": "counties.json",
+    "favorites_dir": "Favorite",
+}
 DEFAULTS: dict[str, str | int] = {
-    "csv_dir": str(DEFAULT_OUT / "csv"),
-    "idx_dir": str(DEFAULT_OUT / "IDX"),
-    "pages_dir": str(DEFAULT_OUT / "Pages"),
-    "pdf_cache_dir": str(DEFAULT_OUT / "PDF_Cache"),
-    "records_cache": str(DEFAULT_OUT / "records_cache.json"),
+    "data_root": str(DEFAULT_OUT),
+    **{key: str(DEFAULT_OUT / relative) for key, relative in DATA_LAYOUT.items()},
     "workers": 8,
 }
 PATH_LABELS = {
@@ -42,8 +53,20 @@ PATH_LABELS = {
     "pages_dir": "Folder pentru paginile extrase din registre",
     "pdf_cache_dir": "Folder cache pentru PDF-urile mari descărcate (~100 MB fiecare)",
     "records_cache": "Fișier cache cu dosarele deja verificate",
+    "fonds_cache": "Fișier cache cu numărul de dosare scanate din fiecare fond",
+    "counties_cache": "Fișier cache cu lista județelor și cid-urile lor",
+    "favorites_dir": "Folder pentru paginile favorite",
 }
 LOG_LINES = 15
+# Shown while a script runs: blocks clicks on the whole page (tabs included), except the
+# "<key>_stop" button. Streamlit drops it on the next rerun, which unlocks the page.
+LOCK_CSS = """
+<style>
+[data-testid="stMainBlockContainer"] { pointer-events: none; }
+[data-testid="stMainBlockContainer"] [class*="st-key-"][class*="_stop"] { pointer-events: auto; }
+[data-testid="stMainBlockContainer"] [role="tablist"] { opacity: 0.4; }
+</style>
+"""
 # Scripts are started through this snippet. On Windows the Stop button sends Ctrl+Break,
 # which would kill a script outright; mapping it to Ctrl+C lets the script save its caches.
 CHILD_BOOTSTRAP = (
@@ -65,11 +88,31 @@ def load_config(path: Path = CONFIG_FILE) -> dict[str, str | int]:
         except (OSError, ValueError):
             saved = {}
         config.update({key: value for key, value in saved.items() if key in DEFAULTS})
+        # Configs saved before the Data root existed: use the folder that holds the CSV folder.
+        if "data_root" not in saved and "csv_dir" in saved:
+            config["data_root"] = str(Path(saved["csv_dir"]).parent)
+        # Folders added to the layout later go under the saved Data root.
+        for key, relative in DATA_LAYOUT.items():
+            if key not in saved:
+                config[key] = str(Path(config["data_root"]) / relative)
     return config
+
+
+def data_layout_paths(root: Path) -> dict[str, str]:
+    return {key: str(root / relative) for key, relative in DATA_LAYOUT.items()}
 
 
 def save_config(config: dict[str, str | int], path: Path = CONFIG_FILE) -> None:
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def apply_data_layout(config: dict[str, str | int], root: Path) -> dict[str, str | int]:
+    """Point every path at the predefined layout under `root`, create its folders, return the new config."""
+    updated = {**config, "data_root": str(root), **data_layout_paths(root)}
+    for relative in DATA_LAYOUT.values():
+        path = root / relative
+        (path.parent if path.suffix else path).mkdir(parents=True, exist_ok=True)
+    return updated
 
 
 def slug(text: str) -> str:
@@ -154,8 +197,11 @@ def saved_path(lines: list[str]) -> Path | None:
 def run_with_ui(key: str, script: str, args: list[str]) -> list[str] | None:
     """Run a script with a Stop button and a live log; return its output lines, or None if stopped."""
     st.session_state[f"{key}_running"] = True
+    lock_box = st.empty()
+    lock_box.markdown(LOCK_CSS, unsafe_allow_html=True)
     stop_box = st.empty()
-    stop_box.button("⏹ Oprește", key=f"{key}_stop", type="secondary")
+    stop_box.button("⏹ Oprește", key=f"{key}_stop", type="secondary",
+                    help="Restul aplicației e blocat până se termină sau oprești căutarea.")
     with st.status("Rulează…", expanded=True) as status:
         code, lines = run_script(script, args, st.empty())
         status.update(
@@ -164,6 +210,7 @@ def run_with_ui(key: str, script: str, args: list[str]) -> list[str] | None:
             expanded=code != 0,
         )
     stop_box.empty()
+    lock_box.empty()
     st.session_state[f"{key}_running"] = False
     return lines
 
@@ -266,30 +313,115 @@ def search_tab(config: dict) -> None:
     csv_download(path, "search_download")
 
 
+def saved_fonds_csvs(folder: Path) -> dict[str, Path]:
+    """County cid -> the newest fonds CSV in `folder` that list_fonds.py saved for it."""
+    found: dict[str, Path] = {}
+    for path in sorted(folder.glob("*.csv")) if folder.is_dir() else []:
+        try:
+            with path.open(encoding="utf-8-sig", newline="") as f:
+                first = next(csv.DictReader(f), None)
+        except (OSError, UnicodeDecodeError, csv.Error):
+            continue
+        cid = (first or {}).get("county_cid")
+        if cid and (cid not in found or path.stat().st_mtime > found[cid].stat().st_mtime):
+            found[cid] = path
+    return found
+
+
+def saved_fonds_csv(folder: Path, county_cid: str) -> Path | None:
+    return saved_fonds_csvs(folder).get(county_cid)
+
+
+def load_counties(path: Path, refresh: bool = False) -> list[dict[str, str]]:
+    """[{"name", "cid"}] of every county: from the cache file, or from the website (then cached)."""
+    if not refresh:
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = None
+        if isinstance(saved, list) and saved and all(
+            isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("cid"), str)
+            for c in saved
+        ):
+            return saved
+    counties = [{"name": name, "cid": cid} for name, cid in list_counties()]
+    if not counties:
+        raise ValueError("site-ul nu a întors niciun județ")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(counties, ensure_ascii=False, indent=2), encoding="utf-8")
+    return counties
+
+
+MANUAL_CID = "manual"
+
+
+def request_counties_refresh() -> None:
+    st.session_state["counties_refresh"] = True
+
+
+def county_picker(config: dict, column, saved: dict[str, Path]) -> str:
+    """County list with the cid filled in; falls back to typing the cid when the list is unavailable."""
+    counties: list[dict[str, str]] = []
+    try:
+        counties = load_counties(Path(config["counties_cache"]),
+                                 refresh=st.session_state.pop("counties_refresh", False))
+    except (OSError, ValueError) as error:
+        column.warning(f"Nu am putut încărca lista județelor ({error}). Scrie cid-ul de mână.")
+    names = {c["cid"]: c["name"] for c in counties}
+    choice = MANUAL_CID
+    if counties:
+        options = [*names, MANUAL_CID]
+        default = "8070533" if "8070533" in names else options[0]
+        pick_col, refresh_col = column.columns([5, 1], vertical_alignment="bottom")
+        choice = pick_col.selectbox(
+            "Județul", options, index=options.index(default), key="county_choice",
+            format_func=lambda cid: "✏️ Alt cid (îl scriu eu)" if cid == MANUAL_CID
+            else f"{names[cid]}{'  💾' if cid in saved else ''}",
+            help="Scrie câteva litere ca să cauți. 💾 = lista de fonduri e deja salvată pe disc.",
+        )
+        refresh_col.button("🔄", key="counties_refresh_button", on_click=request_counties_refresh,
+                           help="Reîncarcă lista județelor de pe site")
+    if choice != MANUAL_CID:
+        column.caption(f"cid: `{choice}`")
+        return choice
+    return column.text_input(
+        "cid-ul județului", value="8070533", key="county_cid",
+        help="Numărul de după cid= în adresa județului din „Navigare” (8070533 = VRANCEA).",
+    ).strip()
+
+
 def fonds_tab(config: dict) -> None:
     st.subheader("🗂️ Fondurile unui județ")
     show_interrupted("fonds")
+    csv_dir = Path(config["csv_dir"])
+    saved_csvs = saved_fonds_csvs(csv_dir)
     col1, col2 = st.columns(2)
-    county = col1.text_input(
-        "cid-ul județului", value="8070533", key="county_cid",
-        help="Numărul de după cid= în adresa județului din „Navigare” (8070533 = VRANCEA).",
-    )
+    county = county_picker(config, col1, saved_csvs)
     scans = col2.checkbox(
         "Numără dosarele scanate din fiecare fond", key="fonds_scans",
-        help="Durează: câteva secunde pe fond, câteva minute pentru fondurile mari.",
+        help="Durează: câteva secunde pe fond, câteva minute pentru fondurile mari. "
+             "Numărătorile se păstrează în cache, deci data viitoare se numără doar fondurile noi.",
     )
-    if st.button("Listează fondurile", type="primary", disabled=not county.strip().isdigit(), key="fonds_run"):
-        csv_dir = Path(config["csv_dir"])
-        args = [county.strip(), "--out-dir", str(csv_dir)]
+    refresh_scans = col2.checkbox(
+        "Renumără toate fondurile (ignoră cache-ul)", key="fonds_refresh_scans", disabled=not scans,
+    )
+    saved = saved_csvs.get(county) if county.isdigit() else None
+    label = "🔄 Reîmprospătează de pe site" if saved else "Listează fondurile"
+    if st.button(label, type="primary", disabled=not county.isdigit(), key="fonds_run"):
+        args = [county, "--out-dir", str(csv_dir)]
         if scans:
-            args += ["--scan-only-media", "--workers", str(config["workers"])]
-        lines = run_with_ui("fonds", "list_fonds.py", args)
-        if found := saved_path(lines):
-            st.session_state["fonds_csv"] = str(found)
+            args += ["--scan-only-media", "--workers", str(config["workers"]),
+                     "--scans-cache", str(config["fonds_cache"])]
+            if refresh_scans:
+                args.append("--refresh-scans")
+        run_with_ui("fonds", "list_fonds.py", args)
+        saved = saved_fonds_csv(csv_dir, county)
 
-    path = Path(st.session_state.get("fonds_csv", ""))
-    if not path.is_file():
+    if saved is None:
         return
+    path = saved
+    updated = time.strftime("%d.%m.%Y %H:%M", time.localtime(path.stat().st_mtime))
+    st.caption(f"📁 Salvat pe disc pe {updated} · apasă „Reîmprospătează” pentru date noi de pe site.")
     table = read_csv(path)
     has_scans = "scanned_records" in table.columns
     if has_scans and st.checkbox("Doar fondurile cu scanări", value=True, key="fonds_only_scans"):
@@ -386,12 +518,96 @@ def idx_tab(config: dict) -> None:
     csv_download(path, "idx_download")
 
 
+def page_pdfs(folder: Path) -> list[Path]:
+    """Extracted page PDFs under `folder`, including its per-search subfolders."""
+    return sorted(folder.rglob("*.pdf")) if folder.is_dir() else []
+
+
+def add_favorite(source: Path, name: str, folder: Path) -> Path:
+    """Copy `source` into `folder` as "<name>.pdf"; never overwrites an existing favorite."""
+    clean = re.sub(r'[\\/:*?"<>|]+', "_", name.strip())
+    clean = re.sub(r"\.pdf$", "", clean, flags=re.IGNORECASE).strip(" .")
+    if not clean:
+        raise ValueError("Scrie un nume pentru favorit.")
+    target = folder / f"{clean}.pdf"
+    if target.exists():
+        raise FileExistsError(f"Există deja un favorit numit „{clean}”.")
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    return target
+
+
+def favorites_tab(config: dict) -> None:
+    st.subheader("⭐ Favorite")
+    pages_root, favorites_root = Path(config["pages_dir"]), Path(config["favorites_dir"])
+    pages = page_pdfs(pages_root)
+    if not pages:
+        st.info(f"Nu există încă pagini extrase în `{pages_root}`. Extrage-le din tabul Indexuri.")
+    else:
+        page = st.selectbox("Pagina extrasă", pages, key="fav_page",
+                            format_func=lambda p: str(p.relative_to(pages_root)))
+        name = st.text_input("Numele sub care o salvezi", value=page.stem, key=f"fav_name_{page}")
+        if st.button("⭐ Adaugă la favorite", type="primary", disabled=not name.strip(), key="fav_add"):
+            try:
+                target = add_favorite(page, name, favorites_root)
+            except (ValueError, OSError) as error:
+                st.error(str(error))
+            else:
+                st.success(f"Adăugat la favorite: {target.stem}")
+
+    st.divider()
+    favorites = sorted(favorites_root.glob("*.pdf")) if favorites_root.is_dir() else []
+    st.markdown(f"**{len(favorites)} favorite** · `{favorites_root}`")
+    for favorite in favorites:
+        name_col, open_col, download_col, delete_col = st.columns([8, 1, 1, 1])
+        name_col.write(favorite.stem)
+        if open_col.button("📄", key=f"fav_open_{favorite.name}", help="Deschide"):
+            open_local(favorite)
+        download_col.download_button("⬇️", favorite.read_bytes(), file_name=favorite.name,
+                                     mime="application/pdf", key=f"fav_download_{favorite.name}",
+                                     help="Descarcă")
+        if delete_col.button("🗑️", key=f"fav_delete_{favorite.name}", help="Șterge din favorite"):
+            favorite.unlink(missing_ok=True)
+            st.rerun()
+
+
+def follow_data_root() -> None:
+    """Called when the Data root field changes: move every path field under the new root."""
+    root = st.session_state["config_data_root"].strip()
+    if root:
+        for key, path in data_layout_paths(Path(root).expanduser()).items():
+            st.session_state[f"config_{key}"] = path
+
+
 def config_tab(config: dict) -> None:
     st.subheader("⚙️ Configurare")
     st.caption(f"Setările se salvează în `{CONFIG_FILE}`. Implicit totul merge în `{DEFAULT_OUT}`.")
+    for key in ["data_root", *PATH_LABELS]:
+        st.session_state.setdefault(f"config_{key}", str(config[key]))
     edited = dict(config)
+    st.markdown("**📁 Structură predefinită de foldere**")
+    root_col, button_col = st.columns([4, 1], vertical_alignment="bottom")
+    edited["data_root"] = root_col.text_input(
+        "Folderul rădăcină Data", key="config_data_root", on_change=follow_data_root,
+        help="Când îl schimbi, toate folderele de mai jos se mută sub el.",
+    )
+    st.caption("Structura: " + ", ".join(f"`{name}`" for name in DATA_LAYOUT.values()))
+    if button_col.button("Încarcă structura", key="config_layout",
+                         disabled=not edited["data_root"].strip()):
+        try:
+            save_config(apply_data_layout(edited, Path(edited["data_root"].strip()).expanduser()))
+        except OSError as error:
+            st.error(f"Nu am putut crea folderele: {error}")
+        else:
+            for key in ["data_root", *PATH_LABELS]:
+                st.session_state.pop(f"config_{key}", None)
+            st.session_state["config_layout_done"] = True
+            st.rerun()
+    if st.session_state.pop("config_layout_done", False):
+        st.success("Structura a fost creată și salvată.")
+    st.divider()
     for key, label in PATH_LABELS.items():
-        edited[key] = st.text_input(label, value=str(config[key]), key=f"config_{key}")
+        edited[key] = st.text_input(label, key=f"config_{key}")
     edited["workers"] = int(st.number_input(
         "Câte cereri simultane către site", min_value=1, max_value=16, value=int(config["workers"]),
         key="config_workers", help="Mai multe = mai rapid, dar prea multe pot duce la blocare de către arhivă.",
@@ -403,9 +619,8 @@ def config_tab(config: dict) -> None:
         st.rerun()
     if col2.button("↩️ Valori implicite", key="config_reset"):
         save_config(dict(DEFAULTS))
-        for key in PATH_LABELS:
+        for key in [*PATH_LABELS, "data_root", "workers"]:
             st.session_state.pop(f"config_{key}", None)
-        st.session_state.pop("config_workers", None)
         st.rerun()
     st.divider()
     st.caption("Starea folderelor:")
@@ -418,13 +633,17 @@ def main() -> None:
     st.set_page_config(page_title="Arhivele Naționale", page_icon="📜", layout="wide")
     st.title("📜 Arhivele Naționale — căutare")
     config = load_config()
-    search, fonds, idx, settings = st.tabs(["🔎 Căutare", "🗂️ Fonduri", "👤 Indexuri", "⚙️ Configurare"])
+    search, fonds, idx, favorites, settings = st.tabs(
+        ["🔎 Căutare", "🗂️ Fonduri", "👤 Indexuri", "⭐ Favorite", "⚙️ Configurare"]
+    )
     with search:
         search_tab(config)
     with fonds:
         fonds_tab(config)
     with idx:
         idx_tab(config)
+    with favorites:
+        favorites_tab(config)
     with settings:
         config_tab(config)
 

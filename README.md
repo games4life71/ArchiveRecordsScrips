@@ -13,7 +13,21 @@ descărcarea indexurilor de nume și extragerea paginilor din registre.
    când o închizi, programul se oprește.
 
 Rezultatele (CSV-uri, indexuri, pagini extrase) se salvează în folderul `out`,
-lângă program. Se pot schimba în tabul **Configurare**.
+lângă program. Se pot schimba în tabul **Configurare**: toate folderele stau sub un
+folder rădăcină „Data” (`CSV`, `IDX`, `Pages`, `PDF_Cache`, `Favorite`, `records_cache.json`,
+`fonds_scans_cache.json`).
+Când schimbi rădăcina, căile se actualizează singure; butonul **Încarcă structura**
+creează folderele și salvează toate căile odată.
+
+În tabul **Favorite** alegi o pagină extrasă din `Pages`, îi dai un nume și o copiezi
+în folderul `Favorite`, unde o poți deschide, descărca sau șterge.
+
+În tabul **Fonduri** alegi județul dintr-o listă (cid-ul se completează singur; lista se ia
+de pe site o singură dată și se ține în `counties.json`, butonul 🔄 o reîncarcă).
+Lista de fonduri a unui județ se salvează în folderul `CSV` și se încarcă de acolo
+data viitoare; butonul **Reîmprospătează de pe site** o descarcă din nou. Numărul de dosare
+scanate din fiecare fond se ține în `fonds_scans_cache.json`, așa că la reîmprospătare
+se numără doar fondurile noi (sau toate, cu bifa „Renumără toate fondurile”).
 
 ## Pornire pe Mac / din terminal
 

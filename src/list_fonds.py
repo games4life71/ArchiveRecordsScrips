@@ -23,6 +23,8 @@ REFERENCE_CODE_FIELD = "2"
 # collection, ...) usually only have inventory files and are checked on their own page.
 ITEM_LEVELS = {"niv.dosar", "niv.document", "dosar", "document"}
 SCAN_FILE_RE = re.compile(r"-FD-", re.IGNORECASE)
+# The archive's root node ("ARHIVELE NATIONALE"); its children are the counties.
+ROOT_CID = "1"
 
 HELP_EPILOG = """\
 examples:
@@ -35,12 +37,16 @@ examples:
   %(prog)s 8070533 --scan-only-media
       also count, for every fond, the records that have scanned files
 
+  %(prog)s 8070533 --scan-only-media --scans-cache fonds_scans_cache.json
+      keep the counts in a cache file; later runs only count the fonds not in it
+      (add --refresh-scans to count every fond again)
+
 finding a county cid:
   open the county in "Navigare" on the website; the number after cid= in the address
   (e.g. .../cautare-navigare/?cid=8070533) is the county cid.
 
 CSV columns:
-  county, reference_code, title, dates, level, cid, url
+  county, county_cid, reference_code, title, dates, level, cid, url
   with --scan-only-media also: scanned_records (records of the fond with scanned files;
   inventory files (-ID-) and name indexes (_IDX.pdf) are not counted as scans)
   (use a reference_code with: script_arhive.py --fond-bulk CODE)
@@ -56,6 +62,12 @@ def code_sort_key(record: Result) -> list[int | str]:
     """Sort "VN-F-00021" before "VN-F-00100" and put records without a code last."""
     parts = re.split(r"(\d+)", record.reference_code or "~")
     return [int(part) if part.isdigit() else part for part in parts]
+
+
+def list_counties() -> list[tuple[str, str]]:
+    """(name, cid) of every county (județ) on the website, in the website's order."""
+    return [(record.reference_code or record.title or record.cid, record.cid)
+            for record, _ in node_children(ROOT_CID, "")]
 
 
 def list_fonds(county_cid: str) -> tuple[Result, list[Result]]:
@@ -123,9 +135,15 @@ def count_scanned_records(code: str) -> int:
     return count
 
 
-def count_scans(fonds: list[Result], workers: int) -> tuple[dict[str, int], list[str]]:
-    """Return (scanned records per fond cid, problems)."""
-    counts: dict[str, int] = {}
+def count_scans(
+    fonds: list[Result], workers: int, counts: dict[str, int] | None = None
+) -> tuple[dict[str, int], list[str]]:
+    """Return (scanned records per fond cid, problems).
+
+    Fonds already in `counts` are not checked again. `counts` is filled in as fonds are
+    checked, so whatever was counted before an interruption can still be saved.
+    """
+    counts = {} if counts is None else counts
     problems: list[str] = []
 
     def job(fond: Result) -> tuple[Result, int | Exception]:
@@ -134,28 +152,56 @@ def count_scans(fonds: list[Result], workers: int) -> tuple[dict[str, int], list
         except (OSError, ValueError) as error:
             return fond, error
 
-    to_check = [fond for fond in fonds if fond.reference_code]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with_code = [fond for fond in fonds if fond.reference_code]
+    to_check = [fond for fond in with_code if fond.cid not in counts]
+    if len(to_check) < len(with_code):
+        print(f"💾 {len(with_code) - len(to_check)} fonds already counted (cache), "
+              f"{len(to_check)} to check", flush=True)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         for done, (fond, outcome) in enumerate(pool.map(job, to_check), 1):
             if isinstance(outcome, Exception):
                 problems.append(f"{fond.reference_code}: scans could not be counted: {outcome}")
             else:
                 counts[fond.cid] = outcome
-            with_scans = sum(1 for n in counts.values() if n)
+            with_scans = sum(1 for checked in with_code if counts.get(checked.cid))
             print(f"\r🖼️  Checked {done}/{len(to_check)} fonds, {with_scans} with scans", end="", flush=True)
+    finally:
+        # On Ctrl+C, don't wait for the fonds that were not started yet.
+        pool.shutdown(wait=False, cancel_futures=True)
     print()
     return counts, problems
 
 
+def load_scans_cache(path: Path) -> dict[str, int]:
+    """Scanned records per fond cid, from a cache file written by save_scans_cache."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    return {str(cid): count for cid, count in saved.items() if isinstance(count, int)}
+
+
+def save_scans_cache(path: Path, counts: dict[str, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(counts, indent=0, sort_keys=True), encoding="utf-8")
+    temporary.replace(path)
+
+
 def write_csv(
-    county_name: str, fonds: list[Result], path: Path, scans: dict[str, int] | None = None
+    county_name: str, fonds: list[Result], path: Path, scans: dict[str, int] | None = None,
+    county_cid: str = "",
 ) -> None:
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        header = ["county", "reference_code", "title", "dates", "level", "cid", "url"]
+        header = ["county", "county_cid", "reference_code", "title", "dates", "level", "cid", "url"]
         writer.writerow(header + (["scanned_records"] if scans is not None else []))
         for fond in fonds:
-            row = [county_name, fond.reference_code, fond.title, fond.dates, fond.level, fond.cid, fond.url]
+            row = [county_name, county_cid, fond.reference_code, fond.title, fond.dates, fond.level,
+                   fond.cid, fond.url]
             if scans is not None:
                 row.append(scans.get(fond.cid, ""))
             writer.writerow(row)
@@ -185,6 +231,14 @@ def main() -> None:
         help="count, for every fond, the records with scanned files (inventories and _IDX indexes excluded)",
     )
     parser.add_argument(
+        "--scans-cache", metavar="FILE",
+        help="with --scan-only-media: cache file for the counts; fonds already in it are not counted again",
+    )
+    parser.add_argument(
+        "--refresh-scans", action="store_true",
+        help="with --scans-cache: count every fond again and update the cache",
+    )
+    parser.add_argument(
         "--workers", type=int, default=4, metavar="N",
         help="with --scan-only-media: how many fonds to check at the same time (default: %(default)s)",
     )
@@ -204,7 +258,15 @@ def main() -> None:
     scans: dict[str, int] | None = None
     problems: list[str] = []
     if args.scan_only_media:
-        scans, problems = count_scans(fonds, args.workers)
+        cache_path = Path(args.scans_cache) if args.scans_cache else None
+        cache = load_scans_cache(cache_path) if cache_path else {}
+        counts = {} if args.refresh_scans else {f.cid: cache[f.cid] for f in fonds if f.cid in cache}
+        try:
+            scans, problems = count_scans(fonds, args.workers, counts)
+        finally:
+            if cache_path:
+                cache.update(counts)
+                save_scans_cache(cache_path, cache)
 
     for fond in fonds:
         if scans is None:
@@ -216,7 +278,7 @@ def main() -> None:
     out_dir = Path(args.out_dir) if args.out_dir else Path(__file__).resolve().parent
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = (out_dir / output).with_suffix(".csv")
-    write_csv(county_name, fonds, csv_path, scans)
+    write_csv(county_name, fonds, csv_path, scans, county_cid=cid)
     summary = f"{len(fonds)} fonds in {county_name}"
     if scans is not None:
         with_scans = sum(1 for n in scans.values() if n)

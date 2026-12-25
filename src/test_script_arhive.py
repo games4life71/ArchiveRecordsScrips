@@ -184,11 +184,29 @@ class ListFondsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "fonds.csv"
-            list_fonds.write_csv("VRANCEA", fonds, path)
+            list_fonds.write_csv("VRANCEA", fonds, path, county_cid="8070533")
             with path.open(encoding="utf-8-sig") as f:
                 rows = list(csv.DictReader(f))
         self.assertEqual([r["reference_code"] for r in rows], ["VN-F-00021", "VN-F-00100", ""])
+        self.assertEqual(rows[0]["county_cid"], "8070533")
         self.assertEqual(rows[0]["url"], "https://descopera.arhivelenationale.ro/cota/?cid=1")
+
+    def test_scan_counts_from_cache_are_not_counted_again(self):
+        fonds = [archive.Result("VRANCEA", "1", reference_code="VN-F-00021"),
+                 archive.Result("VRANCEA", "2", reference_code="VN-F-00022")]
+        counts = {"1": 7}
+        with patch.object(list_fonds, "count_scanned_records", return_value=3) as counted, \
+                redirect_stdout(io.StringIO()):
+            scans, problems = list_fonds.count_scans(fonds, 2, counts)
+        self.assertEqual(scans, {"1": 7, "2": 3})
+        self.assertIs(scans, counts)
+        self.assertEqual(problems, [])
+        counted.assert_called_once_with("VN-F-00022")
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder) / "sub" / "fonds_scans_cache.json"
+            self.assertEqual(list_fonds.load_scans_cache(cache), {})
+            list_fonds.save_scans_cache(cache, scans)
+            self.assertEqual(list_fonds.load_scans_cache(cache), {"1": 7, "2": 3})
 
     def test_scan_count_skips_inventories_indexes_and_other_fonds(self):
         def row(cid, code, level):
@@ -257,6 +275,52 @@ class AppRunnerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.app.run_script("fake.py", [], box)
         self.assertTrue(marker.exists())
+
+    def test_data_layout_creates_folders_and_saves_paths(self):
+        root = Path(self.folder.name) / "Data"
+        config_file = Path(self.folder.name) / "app_config.json"
+        config = self.app.apply_data_layout({**self.app.DEFAULTS, "workers": 3}, root)
+        self.app.save_config(config, config_file)
+        loaded = self.app.load_config(config_file)
+        self.assertEqual(loaded["data_root"], str(root))
+        self.assertEqual(loaded["csv_dir"], str(root / "CSV"))
+        self.assertEqual(loaded["records_cache"], str(root / "records_cache.json"))
+        self.assertEqual(loaded["workers"], 3)
+        for name in ["CSV", "IDX", "Pages", "PDF_Cache", "Favorite"]:
+            self.assertTrue((root / name).is_dir())
+        self.assertFalse((root / "records_cache.json").exists())
+
+    def test_saved_fonds_csv_is_found_by_county_cid(self):
+        folder = Path(self.folder.name)
+        (folder / "notes.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        for name, cid in [("Fonds_VRANCEA.csv", "8070533"), ("Fonds_GALATI.csv", "8070000")]:
+            (folder / name).write_text(f"county,county_cid,cid\nX,{cid},1\n", encoding="utf-8-sig")
+        self.assertEqual(self.app.saved_fonds_csv(folder, "8070533"), folder / "Fonds_VRANCEA.csv")
+        self.assertIsNone(self.app.saved_fonds_csv(folder, "1"))
+
+    def test_counties_come_from_cache_and_refresh_from_site(self):
+        cache = Path(self.folder.name) / "Data" / "counties.json"
+        with patch.object(self.app, "list_counties", return_value=[("VRANCEA", "8070533")]) as site:
+            self.assertEqual(self.app.load_counties(cache), [{"name": "VRANCEA", "cid": "8070533"}])
+            self.assertEqual(self.app.load_counties(cache), [{"name": "VRANCEA", "cid": "8070533"}])
+            self.assertEqual(site.call_count, 1)
+            self.app.load_counties(cache, refresh=True)
+            self.assertEqual(site.call_count, 2)
+
+    def test_favorite_is_copied_under_its_name_without_overwriting(self):
+        source = Path(self.folder.name) / "Pages" / "Stoleru" / "scan 0199.pdf"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"%PDF page")
+        favorites = Path(self.folder.name) / "Favorite"
+        self.assertEqual(self.app.page_pdfs(source.parents[1]), [source])
+        target = self.app.add_favorite(source, " Bunica: Varvara.pdf ", favorites)
+        self.assertEqual(target, favorites / "Bunica_ Varvara.pdf")
+        self.assertEqual(target.read_bytes(), b"%PDF page")
+        self.assertTrue(source.exists())
+        with self.assertRaises(FileExistsError):
+            self.app.add_favorite(source, "Bunica_ Varvara", favorites)
+        with self.assertRaises(ValueError):
+            self.app.add_favorite(source, " .pdf ", favorites)
 
 
 if __name__ == "__main__":
