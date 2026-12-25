@@ -8,17 +8,13 @@ import csv
 import json
 import re
 import sys
-import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from archive_common import API_URL, Result, get
+from archive_common import Result
 from archive_files import is_idx, load_files
-from archive_fond import find_fond, node_children, normalize_code
-from archive_search import PAGE_SIZE, ROW_RE, parse_row
+from archive_fond import find_fond, node_children, records_with_files
 
-# Field ids of the website's field search ("Căutare pe câmpuri").
-REFERENCE_CODE_FIELD = "2"
 # Levels whose records carry the scans themselves; the other levels (fond, subfond,
 # collection, ...) usually only have inventory files and are checked on their own page.
 ITEM_LEVELS = {"niv.dosar", "niv.document", "dosar", "document"}
@@ -97,46 +93,6 @@ def read_fonds_csv(path: Path) -> tuple[str, list[Result]]:
         for row in rows if row.get("cid")
     ]
     return county_name, fonds
-
-
-def records_with_files(code: str) -> list[Result]:
-    """Every record whose reference code starts with `code` and that has attached files.
-
-    Uses the website's field search with "only records with images or files" (sm=1).
-    """
-    wanted = normalize_code(code)
-    records: list[Result] = []
-    page = 1
-    while True:
-        params = [
-            ("action", "get_advanced_search"),
-            ("searchParams[ts][0][FieldId]", REFERENCE_CODE_FIELD),
-            ("searchParams[ts][0][Negate]", "false"),
-            ("searchParams[ts][0][Operator]", "StartsWith"),
-            ("searchParams[ts][0][Value]", code),
-            ("searchParams[so]", "AND"),
-            ("searchParams[sm]", "1"),
-            ("searchParams[pg]", str(page)),
-            ("searchParams[pgs]", str(PAGE_SIZE)),
-            ("searchParams[srt]", "0"),
-            ("searchParams[sro]", "1"),
-        ]
-        response = json.loads(get(f"{API_URL}?{urllib.parse.urlencode(params)}", ajax=True))
-        data = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(data, dict):
-            raise ValueError(f"invalid field search response for {code}, page {page}")
-        html = data.get("htmlResult") or ""
-        rows = [] if "empty_results" in html else list(ROW_RE.finditer(html))
-        for i, row in enumerate(rows):
-            end = rows[i + 1].start() if i + 1 < len(rows) else len(html)
-            record = parse_row(html[row.end():end], row.group(1), code)
-            found = normalize_code(record.reference_code)
-            # StartsWith would also accept e.g. VN-F-000210 for VN-F-00021.
-            if found == wanted or found.startswith(wanted + "-"):
-                records.append(record)
-        if len(rows) < PAGE_SIZE:
-            return records
-        page += 1
 
 
 def has_scans(record: Result) -> bool:

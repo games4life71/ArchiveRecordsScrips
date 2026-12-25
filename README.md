@@ -19,6 +19,12 @@ folder rădăcină „Data” (`CSV`, `IDX`, `Pages`, `PDF_Cache`, `Favorite`, `
 Când schimbi rădăcina, căile se actualizează singure; butonul **Încarcă structura**
 creează folderele și salvează toate căile odată.
 
+În tabul **Căutare**, la „Tot un fond”, coloana **Unitate (comuna)** arată titlurile unităților
+de deasupra dosarului (de ex. comuna), iar filtrul după titlu caută și în ele. Numele lor se
+citesc o dată pe fond și se țin în `fond_units_cache.json`. Bifa **Doar lista** sare peste
+deschiderea fiecărui dosar: e mult mai
+rapid, dar fără linkuri PDF și fără indexuri (păstrează doar fișierele dosarelor deja din cache).
+
 În tabul **Favorite** alegi o pagină extrasă din `Pages`, îi dai un nume și o copiezi
 în folderul `Favorite`, unde o poți deschide, descărca sau șterge.
 

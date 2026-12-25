@@ -61,6 +61,22 @@ class FondSearchTests(unittest.TestCase):
         self.assertEqual(params[1]["searchParams[pg]"], ["2"])
         self.assertEqual(params[1]["searchParams[count]"], ["101"])
 
+    def test_field_search_pages_fetched_in_parallel_keep_their_order(self):
+        def row(i):
+            return (f"<div data-idx='{i}' class='tblRow'><div class='tblCol_title'><a>T</a><br>"
+                    f"<b>Cota UD:</b> VN-F-00021-{i}</div></div>")
+
+        def get(url, ajax=False):
+            page = int(parse_qs(urlparse(url).query)["searchParams[pg]"][0])
+            ids = range((page - 1) * 100, min(page * 100, 250))
+            html = f"<div data-count='250'></div>" + "".join(row(i) for i in ids)
+            return json.dumps({"data": {"htmlResult": html}})
+
+        with patch.object(archive, "get", side_effect=get) as fetched:
+            records = archive.records_with_files("VN-F-00021", workers=3)
+        self.assertEqual([r.cid for r in records], [str(i) for i in range(250)])
+        self.assertEqual(fetched.call_count, 3)
+
     def test_children_pages_fetched_in_parallel_keep_their_order(self):
         def get(url, ajax=False):
             page = int(parse_qs(urlparse(url).query)["searchParams[pg]"][0])
@@ -94,12 +110,31 @@ class FondSearchTests(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("offline", failures[0])
 
+    def test_title_filter_also_matches_the_commune_above_the_record(self):
+        fond = archive.Result("x", "F", reference_code="NT-F-00031")
+        tree = {
+            "F": [(archive.Result("", "S2", reference_code="NT-F-00031-2 SECTIUNEA EXEMPLARUL I"), True)],
+            "S2": [(archive.Result("", "C4", title="BĂCEŞTI", reference_code="NT-F-00031-2-4"), True),
+                   (archive.Result("", "C3", title="BAHNA", reference_code="NT-F-00031-2-3"), True)],
+        }
+        records = [archive.Result("x", "1", title="Registru pentru născuţi", reference_code="NT-F-00031-2-4-1900-1"),
+                   archive.Result("x", "2", title="Registru", reference_code="NT-F-00031-2-3-1901-1")]
+        with patch.object(archive, "node_children", side_effect=lambda pid, q, w=1: tree[pid]) as opened, \
+                patch.object(archive, "records_with_files", return_value=records), \
+                patch.object(archive, "find_fond", return_value=fond), redirect_stdout(io.StringIO()):
+            found, _ = archive.fond_search("NT-F-00031", ["Bacesti"], 2)
+        self.assertEqual([r.cid for r in found], ["1"])
+        self.assertEqual(found[0].unit, "SECTIUNEA EXEMPLARUL I / BĂCEŞTI")
+        self.assertEqual(sorted(call.args[0] for call in opened.call_args_list), ["F", "S2"])
+
     def test_title_filters_ignore_accents_and_group_queries(self):
         root = archive.Result("807", "807", reference_code="VN-F-00021")
         child = archive.Result("fond", "1", title="Mărășești-deces")
         with patch.object(archive, "find_fond", return_value=root):
-            with patch.object(archive, "fond_records", return_value=([root, child], [])):
+            with patch.object(archive, "records_with_files", return_value=[root, child]), \
+                    patch.object(archive, "fond_records") as walked, redirect_stdout(io.StringIO()):
                 records, failures = archive.fond_search("807", ["marasesti", "DECES"], 1)
+        walked.assert_not_called()
         self.assertEqual([r.query for r in records], ["marasesti", "DECES"])
         self.assertEqual([r.cid for r in records], ["1", "1"])
         self.assertEqual(root.query, "VN-F-00021")
@@ -188,6 +223,19 @@ class ArchiveCliTests(unittest.TestCase):
                 self.assertEqual(idx.read_bytes(), b"existing index")
 
 
+    def test_list_only_csv_leaves_file_columns_of_unopened_records_empty(self):
+        checked = archive_files.Result("q", "1", title="Checked", files=[("u1", "A_IDX.pdf"), ("u2", "A.pdf")])
+        unopened = archive_files.Result("q", "2", title="Unopened")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "list.csv"
+            archive_files.write_csv([checked, unopened], path, frozenset({"2"}))
+            with path.open(encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual((rows[0]["files"], rows[0]["file_count"], rows[0]["has_idx"]), ("u2", "2", "yes"))
+        self.assertEqual((rows[1]["files"], rows[1]["file_count"], rows[1]["has_idx"]), ("", "", ""))
+        self.assertEqual(rows[1]["record_url"], unopened.url)
+
+
 class ListFondsTests(unittest.TestCase):
     def test_fonds_sorted_by_code_number_and_saved(self):
         county = archive.Result("8070533", "8070533", reference_code="VRANCEA")
@@ -248,7 +296,7 @@ class ListFondsTests(unittest.TestCase):
             return record
 
         response = json.dumps({"data": {"htmlResult": html}})
-        with patch.object(list_fonds, "get", return_value=response), \
+        with patch.object(archive, "get", return_value=response), \
                 patch.object(list_fonds, "load_files", side_effect=load) as loaded:
             self.assertEqual(list_fonds.count_scanned_records("VN-F-00021"), 2)
         self.assertEqual(sorted(call.args[0].cid for call in loaded.call_args_list), ["1", "4"])

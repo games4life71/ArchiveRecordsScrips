@@ -34,6 +34,8 @@ class Result:
     level: str = ""
     dates: str = ""
     files: list[tuple[str, str]] = field(default_factory=list)
+    # Titles of the units above the record inside its fond (e.g. the commune), " / "-separated.
+    unit: str = ""
 
     @property
     def url(self) -> str:

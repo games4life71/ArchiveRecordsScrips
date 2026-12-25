@@ -162,16 +162,21 @@ def download_idx(results: list[Result], folder: Path) -> None:
     print(f"\n📁 IDX files saved in: {folder}")
 
 
-def write_csv(results: list[Result], path: Path) -> None:
+def write_csv(results: list[Result], path: Path, unchecked: frozenset[str] = frozenset()) -> None:
+    """Write `results`; records whose cid is in `unchecked` were not opened, so their
+    file columns are left empty instead of saying they have no files."""
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow([
-            "query", "title", "reference_code", "level", "dates", "files", "file_count", "has_idx", "record_url",
+            "query", "title", "unit", "reference_code", "level", "dates", "files", "file_count", "has_idx", "record_url",
             "previews",
         ])
         for r in results:
+            if r.cid in unchecked:
+                writer.writerow([r.query, r.title, r.unit, r.reference_code, r.level, r.dates, "", "", "", r.url, ""])
+                continue
             writer.writerow([
-                r.query, r.title, r.reference_code, r.level, r.dates,
+                r.query, r.title, r.unit, r.reference_code, r.level, r.dates,
                 " | ".join(url for url, name in r.files if not is_idx(name)),
                 len(r.files),
                 "yes" if has_idx(r) else "no",

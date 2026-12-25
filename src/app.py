@@ -269,7 +269,13 @@ def search_tab(config: dict) -> None:
     queries = [line.strip() for line in queries_text.splitlines() if line.strip()]
     col1, col2 = st.columns(2)
     name = col1.text_input("Numele rezultatului (CSV și subfolderul IDX)", value=name_default, key=f"search_name_{name_default}")
-    download_idx = col2.checkbox("Descarcă indexurile _IDX.pdf", value=True, key="search_idx")
+    list_only = col2.checkbox(
+        "Doar lista (fără să deschidă fiecare dosar)", key="search_list_only",
+        help="Mult mai rapid: nu citește fișierele fiecărui dosar, deci fără linkuri PDF și fără indexuri. "
+             "Dosarele verificate deja (din cache) își păstrează fișierele.",
+    )
+    download_idx = col2.checkbox("Descarcă indexurile _IDX.pdf", value=True, key="search_idx",
+                                 disabled=list_only) and not list_only
     refresh = col2.checkbox("Reverifică toate dosarele (ignoră cache-ul)", key="search_refresh")
 
     can_run = bool(fond_code.strip()) if mode == "Tot un fond" else bool(queries)
@@ -281,7 +287,9 @@ def search_tab(config: dict) -> None:
                 "--workers", str(config["workers"])]
         if mode == "Tot un fond":
             args += ["--fond-bulk", fond_code.strip()]
-        if download_idx:
+        if list_only:
+            args.append("--list-only")
+        elif download_idx:
             args += ["--idx", "--idx-dir", str(Path(config["idx_dir"]) / slug(name))]
         if refresh:
             args.append("--refresh")
@@ -292,19 +300,20 @@ def search_tab(config: dict) -> None:
     if not path.is_file():
         return
     table = read_csv(path)
-    st.markdown(f"**{len(table)} dosare cu fișiere** · `{path}`")
+    st.markdown(f"**{len(table)} dosare** · `{path}`")
     if table.empty:
         return
     table["pdf"] = [preview_url(files.split(" | ")[0]) if files else "" for files in table["files"]]
-    title_filter = st.text_input("Filtrează după titlu", key="search_filter")
+    title_filter = st.text_input("Filtrează după titlu sau unitate", key="search_filter")
     if title_filter:
-        table = table[table["title"].str.contains(title_filter, case=False, regex=False)]
-    columns = [c for c in ["query", "title", "dates", "reference_code", "level", "has_idx", "file_count",
+        searched = table["title"] + " " + table.get("unit", "")
+        table = table[searched.str.contains(title_filter, case=False, regex=False)]
+    columns = [c for c in ["query", "title", "unit", "dates", "reference_code", "level", "has_idx", "file_count",
                            "pdf", "record_url"] if c in table.columns]
     st.dataframe(
         table[columns], hide_index=True, width="stretch",
         column_config={
-            "query": "Căutare", "title": "Titlu", "dates": "Ani", "reference_code": "Cotă",
+            "query": "Căutare", "title": "Titlu", "unit": "Unitate (comuna)", "dates": "Ani", "reference_code": "Cotă",
             "level": "Nivel", "has_idx": "Are index", "file_count": "Fișiere",
             "pdf": st.column_config.LinkColumn("PDF", display_text="Deschide"),
             "record_url": st.column_config.LinkColumn("Pagina", display_text="Pagina"),

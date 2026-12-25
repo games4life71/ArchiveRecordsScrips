@@ -76,6 +76,9 @@ examples:
   %(prog)s --fond-bulk VN-F-00021 Marasesti Focsani
       only the records of the fond whose title contains Marasesti or Focsani
 
+  %(prog)s --fond-bulk VN-F-00021 --list-only
+      only list the records, without opening each one to read its files (much faster)
+
   %(prog)s "PLACE NAME" --idx
       also download the _IDX.pdf files into the IDX/ folder
 
@@ -134,6 +137,11 @@ def main() -> None:
         help="how many record pages to check at the same time (default: %(default)s)",
     )
     parser.add_argument(
+        "--list-only", action="store_true",
+        help="only list the records, without opening each one to read its files; records already in "
+             "the cache keep their files, the others get empty file columns (no --idx)",
+    )
+    parser.add_argument(
         "--fond-bulk", metavar="CODE",
         help=(
             "list every record of a fond (e.g. VN-F-00021, or the numeric cid from the record URL) "
@@ -146,17 +154,23 @@ def main() -> None:
         parser.error("--workers must be at least 1")
     if args.fond_bulk is not None and not args.fond_bulk.strip():
         parser.error("--fond-bulk must not be empty")
+    if args.list_only and args.idx:
+        parser.error("--idx needs the files of each record, so it cannot be used with --list-only")
 
     queries = [q.strip() for q in args.queries if q.strip()]
     if not queries and not args.fond_bulk:
         parser.print_help()
         sys.exit(1)
 
+    cache_path = Path(__file__).resolve().parent / (args.cache_file or CACHE_FILE)
     results: list[Result] = []
     seen: set[tuple[str, str]] = set()
     failures: list[str] = []
     if args.fond_bulk:
-        found_in_fond, fond_failures = fond_search(args.fond_bulk.strip(), queries, args.workers)
+        found_in_fond, fond_failures = fond_search(
+            args.fond_bulk.strip(), queries, args.workers,
+            units_cache=cache_path.parent / "fond_units_cache.json", refresh=args.refresh,
+        )
         failures.extend(fond_failures)
         queries = []
         for r in found_in_fond:
@@ -175,8 +189,22 @@ def main() -> None:
                 seen.add((query, r.cid))
                 results.append(r)
 
-    cache_path = Path(__file__).resolve().parent / (args.cache_file or CACHE_FILE)
     cache = {} if args.refresh else load_cache(cache_path)
+    if args.list_only:
+        unchecked = frozenset(r.cid for r in results if r.cid not in cache)
+        for r in results:
+            if r.cid in cache:
+                r.files = [(url, name) for url, name in cache[r.cid]["files"]]
+        csv_path = (Path(__file__).resolve().parent / args.output).with_suffix(".csv")
+        write_csv(results, csv_path, unchecked)
+        print(f"\n🎉 {len(results)} records listed ({len(results) - len(unchecked)} with files from the cache, "
+              f"{len(unchecked)} not opened). Saved to:\n   -> {csv_path}")
+        if failures:
+            print(f"\n⚠️  {len(failures)} problem(s) during this run (results above may be incomplete):")
+            for failure in failures:
+                print(f"   - {failure}")
+            sys.exit(1)
+        return
     try:
         with_files, failed_records = only_with_files(results, cache, args.workers)
     finally:
