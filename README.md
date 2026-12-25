@@ -1,4 +1,4 @@
-# Căutare în Arhivele Naționale (eANR)
+c# Căutare în Arhivele Naționale (eANR)
 
 Programe pentru căutarea dosarelor scanate pe descopera.arhivelenationale.ro,
 descărcarea indexurilor de nume și extragerea paginilor din registre.
@@ -25,9 +25,12 @@ creează folderele și salvează toate căile odată.
 În tabul **Fonduri** alegi județul dintr-o listă (cid-ul se completează singur; lista se ia
 de pe site o singură dată și se ține în `counties.json`, butonul 🔄 o reîncarcă).
 Lista de fonduri a unui județ se salvează în folderul `CSV` și se încarcă de acolo
-data viitoare; butonul **Reîmprospătează de pe site** o descarcă din nou. Numărul de dosare
-scanate din fiecare fond se ține în `fonds_scans_cache.json`, așa că la reîmprospătare
-se numără doar fondurile noi (sau toate, cu bifa „Renumără toate fondurile”).
+data viitoare; butonul **Reîmprospătează lista de pe site** o descarcă din nou (paginile
+listei se cer în paralel). Numărul de dosare scanate din fiecare fond se ține în
+`fonds_scans_cache.json` și apare în tabel mereu când e în cache; la numărare se numără doar
+fondurile care lipsesc din cache (sau toate, cu bifa „Renumără toate fondurile”). Butonul
+**Numără dosarele scanate (fără reîmprospătare)** numără pe lista deja salvată, fără s-o
+mai descarce.
 
 ## Pornire pe Mac / din terminal
 

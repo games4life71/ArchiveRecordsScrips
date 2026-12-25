@@ -398,23 +398,36 @@ def fonds_tab(config: dict) -> None:
     col1, col2 = st.columns(2)
     county = county_picker(config, col1, saved_csvs)
     scans = col2.checkbox(
-        "Numără dosarele scanate din fiecare fond", key="fonds_scans",
+        "Numără și dosarele scanate din fiecare fond", key="fonds_scans",
         help="Durează: câteva secunde pe fond, câteva minute pentru fondurile mari. "
-             "Numărătorile se păstrează în cache, deci data viitoare se numără doar fondurile noi.",
+             "Numărătorile se păstrează în cache: se numără doar fondurile care nu sunt deja numărate, "
+             "iar cele din cache apar în tabel și fără bifa asta.",
     )
     refresh_scans = col2.checkbox(
-        "Renumără toate fondurile (ignoră cache-ul)", key="fonds_refresh_scans", disabled=not scans,
+        "Renumără toate fondurile (ignoră cache-ul)", key="fonds_refresh_scans",
     )
     saved = saved_csvs.get(county) if county.isdigit() else None
-    label = "🔄 Reîmprospătează de pe site" if saved else "Listează fondurile"
-    if st.button(label, type="primary", disabled=not county.isdigit(), key="fonds_run"):
-        args = [county, "--out-dir", str(csv_dir)]
-        if scans:
-            args += ["--scan-only-media", "--workers", str(config["workers"]),
-                     "--scans-cache", str(config["fonds_cache"])]
-            if refresh_scans:
-                args.append("--refresh-scans")
-        run_with_ui("fonds", "list_fonds.py", args)
+    common = ["--workers", str(config["workers"]), "--scans-cache", str(config["fonds_cache"])]
+    if saved:
+        # Overwrite the saved list in place, whatever its file name.
+        common += ["-o", saved.stem, "--out-dir", str(saved.parent)]
+    else:
+        common += ["--out-dir", str(csv_dir)]
+    count_flags = ["--scan-only-media", *(["--refresh-scans"] if refresh_scans else [])]
+    run_col, count_col = st.columns(2)
+    label = "🔄 Reîmprospătează lista de pe site" if saved else "Listează fondurile"
+    run_clicked = run_col.button(label, type="primary", disabled=not county.isdigit(), key="fonds_run",
+                                 width="stretch")
+    count_clicked = bool(saved) and count_col.button(
+        "🖼️ Numără dosarele scanate (fără reîmprospătare)", key="fonds_count", width="stretch",
+        help="Folosește lista salvată pe disc, fără s-o mai descarce de pe site.",
+    )
+    if run_clicked:
+        run_with_ui("fonds", "list_fonds.py", [county, *common, *(count_flags if scans else [])])
+        saved = saved_fonds_csv(csv_dir, county)
+    elif count_clicked:
+        run_with_ui("fonds", "list_fonds.py",
+                    [county, "--from-csv", str(saved), *common, *count_flags])
         saved = saved_fonds_csv(csv_dir, county)
 
     if saved is None:

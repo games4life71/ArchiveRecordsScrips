@@ -39,7 +39,11 @@ examples:
 
   %(prog)s 8070533 --scan-only-media --scans-cache fonds_scans_cache.json
       keep the counts in a cache file; later runs only count the fonds not in it
-      (add --refresh-scans to count every fond again)
+      (add --refresh-scans to count every fond again). With --scans-cache but without
+      --scan-only-media, the scanned_records column is still filled in from the cache.
+
+  %(prog)s 8070533 --from-csv Fonds_VRANCEA.csv --scan-only-media --scans-cache fonds_scans_cache.json
+      count the scans for a list saved earlier, without listing the fonds again
 
 finding a county cid:
   open the county in "Navigare" on the website; the number after cid= in the address
@@ -70,15 +74,29 @@ def list_counties() -> list[tuple[str, str]]:
             for record, _ in node_children(ROOT_CID, "")]
 
 
-def list_fonds(county_cid: str) -> tuple[Result, list[Result]]:
+def list_fonds(county_cid: str, workers: int = 1) -> tuple[Result, list[Result]]:
     county = find_fond(county_cid)
     if county is None:
         raise SystemExit(f"❌ No record found for cid {county_cid}. Check the number after cid= in the URL.")
     name = county.reference_code or county.title or county_cid
     print(f"🗺️  {name} | {county.url}")
-    print("⏳ Listing its fonds (about 20 seconds per 100)...", flush=True)
-    fonds = sorted((record for record, _ in node_children(county_cid, name)), key=code_sort_key)
+    print("⏳ Listing its fonds...", flush=True)
+    fonds = sorted((record for record, _ in node_children(county_cid, name, workers)), key=code_sort_key)
     return county, fonds
+
+
+def read_fonds_csv(path: Path) -> tuple[str, list[Result]]:
+    """(county name, fonds) from a CSV written by write_csv."""
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    county_name = rows[0].get("county", "") if rows else ""
+    fonds = [
+        Result(query=county_name, cid=row["cid"], title=row.get("title", ""),
+               reference_code=row.get("reference_code", ""), level=row.get("level", ""),
+               dates=row.get("dates", ""))
+        for row in rows if row.get("cid")
+    ]
+    return county_name, fonds
 
 
 def records_with_files(code: str) -> list[Result]:
@@ -227,12 +245,17 @@ def main() -> None:
         help="folder for the CSV file (default: next to the script)",
     )
     parser.add_argument(
+        "--from-csv", metavar="FILE",
+        help="take the fonds from a CSV saved earlier instead of listing them on the website",
+    )
+    parser.add_argument(
         "--scan-only-media", action="store_true",
         help="count, for every fond, the records with scanned files (inventories and _IDX indexes excluded)",
     )
     parser.add_argument(
         "--scans-cache", metavar="FILE",
-        help="with --scan-only-media: cache file for the counts; fonds already in it are not counted again",
+        help="cache file for the scan counts: fonds already in it are not counted again, "
+             "and the counts are used for the CSV even without --scan-only-media",
     )
     parser.add_argument(
         "--refresh-scans", action="store_true",
@@ -240,7 +263,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--workers", type=int, default=4, metavar="N",
-        help="with --scan-only-media: how many fonds to check at the same time (default: %(default)s)",
+        help="how many requests to make at the same time (default: %(default)s)",
     )
     args = parser.parse_args()
     cid = args.cid.strip()
@@ -250,23 +273,31 @@ def main() -> None:
         parser.error("--workers must be at least 1")
 
     try:
-        county, fonds = list_fonds(cid)
+        if args.from_csv:
+            county_name, fonds = read_fonds_csv(Path(args.from_csv))
+            county_name = county_name or cid
+            print(f"📄 {len(fonds)} fonds of {county_name} from {args.from_csv}", flush=True)
+        else:
+            county, fonds = list_fonds(cid, args.workers)
+            county_name = county.reference_code or county.title or cid
     except (OSError, ValueError) as error:
         sys.exit(f"❌ Could not list the fonds: {error}")
 
-    county_name = county.reference_code or county.title or cid
-    scans: dict[str, int] | None = None
+    cache_path = Path(args.scans_cache) if args.scans_cache else None
+    cache = load_scans_cache(cache_path) if cache_path else {}
+    cached = {f.cid: cache[f.cid] for f in fonds if f.cid in cache}
+    scans: dict[str, int] | None = cached or None
     problems: list[str] = []
     if args.scan_only_media:
-        cache_path = Path(args.scans_cache) if args.scans_cache else None
-        cache = load_scans_cache(cache_path) if cache_path else {}
-        counts = {} if args.refresh_scans else {f.cid: cache[f.cid] for f in fonds if f.cid in cache}
+        counts = {} if args.refresh_scans else cached
         try:
             scans, problems = count_scans(fonds, args.workers, counts)
         finally:
             if cache_path:
                 cache.update(counts)
                 save_scans_cache(cache_path, cache)
+    elif scans is not None:
+        print(f"💾 Scan counts for {len(scans)}/{len(fonds)} fonds taken from the cache", flush=True)
 
     for fond in fonds:
         if scans is None:

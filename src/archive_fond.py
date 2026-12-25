@@ -40,12 +40,13 @@ def parse_node(node_html: str, cid: str, query: str) -> Result:
     )
 
 
-def node_children(pid: str, query: str) -> list[tuple[Result, bool]]:
-    """Return every direct child of a tree node as (record, has_children)."""
-    children: list[tuple[Result, bool]] = []
-    page = 1
-    count = 0
-    while True:
+def node_children(pid: str, query: str, workers: int = 1) -> list[tuple[Result, bool]]:
+    """Return every direct child of a tree node as (record, has_children).
+
+    The first page gives the total count; with `workers` > 1 the other pages are
+    fetched at the same time.
+    """
+    def fetch(page: int, count: int) -> tuple[list[tuple[Result, bool]], int]:
         params = {
             "action": "get_node_children",
             "searchParams[pid]": pid,
@@ -61,16 +62,31 @@ def node_children(pid: str, query: str) -> list[tuple[Result, bool]]:
         if not isinstance(data.get("params"), dict) or "count" not in data["params"]:
             raise ValueError(f"Missing hierarchy count for {pid}, page {page}")
         html = data.get("nodeChildren") or ""
-        count = int(data["params"]["count"])
         nodes = list(NODE_RE.finditer(html))
-        if not nodes and len(children) < count:
-            raise ValueError(f"Incomplete hierarchy for {pid}, page {page}: {len(children)}/{count}")
+        found = []
         for i, node in enumerate(nodes):
             end = nodes[i + 1].start() if i + 1 < len(nodes) else len(html)
-            children.append((parse_node(html[node.end():end], node.group(1), query), "hasChildren" in node.group(2)))
-        if not nodes or len(children) >= count:
-            return children
-        page += 1
+            found.append((parse_node(html[node.end():end], node.group(1), query), "hasChildren" in node.group(2)))
+        return found, int(data["params"]["count"])
+
+    children, count = fetch(1, 0)
+    pages = range(2, -(-count // TREE_PAGE_SIZE) + 1)
+    if children and len(children) < count and pages:
+        def job(page: int) -> list[tuple[Result, bool]]:
+            return fetch(page, count)[0]
+
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(pages))) as pool:
+                results = list(pool.map(job, pages))
+        else:
+            results = map(job, pages)
+        for page, found in zip(pages, results):
+            if not found:
+                raise ValueError(f"Incomplete hierarchy for {pid}, page {page}: {len(children)}/{count}")
+            children.extend(found)
+    if len(children) < count:
+        raise ValueError(f"Incomplete hierarchy for {pid}: {len(children)}/{count}")
+    return children
 
 
 def find_fond(code: str) -> Result | None:

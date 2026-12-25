@@ -51,6 +51,16 @@ class FondSearchTests(unittest.TestCase):
         self.assertEqual(params[1]["searchParams[pg]"], ["2"])
         self.assertEqual(params[1]["searchParams[count]"], ["101"])
 
+    def test_children_pages_fetched_in_parallel_keep_their_order(self):
+        def get(url, ajax=False):
+            page = int(parse_qs(urlparse(url).query)["searchParams[pg]"][0])
+            ids = range((page - 1) * 100, min(page * 100, 250))
+            return json.dumps({"data": {"nodeChildren": "".join(node(i) for i in ids),
+                                        "params": {"count": 250}}})
+        with patch.object(archive, "get", side_effect=get):
+            children = archive.node_children("root", "fond", workers=3)
+        self.assertEqual([r.cid for r, _ in children], [str(i) for i in range(250)])
+
     def test_invalid_or_truncated_response_is_not_success(self):
         for response in (
             {"success": False},
@@ -187,6 +197,10 @@ class ListFondsTests(unittest.TestCase):
             list_fonds.write_csv("VRANCEA", fonds, path, county_cid="8070533")
             with path.open(encoding="utf-8-sig") as f:
                 rows = list(csv.DictReader(f))
+            county_name, reread = list_fonds.read_fonds_csv(path)
+        self.assertEqual(county_name, "VRANCEA")
+        self.assertEqual([(f.cid, f.reference_code, f.title) for f in reread],
+                         [(f.cid, f.reference_code, f.title) for f in fonds])
         self.assertEqual([r["reference_code"] for r in rows], ["VN-F-00021", "VN-F-00100", ""])
         self.assertEqual(rows[0]["county_cid"], "8070533")
         self.assertEqual(rows[0]["url"], "https://descopera.arhivelenationale.ro/cota/?cid=1")
