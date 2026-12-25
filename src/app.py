@@ -26,7 +26,7 @@ import pandas as pd
 import streamlit as st
 
 from archive_common import preview_url
-from list_fonds import list_counties
+from list_fonds import list_counties, load_scans_cache
 
 SRC = Path(__file__).resolve().parent
 CONFIG_FILE = SRC / "app_config.json"
@@ -436,6 +436,14 @@ def fonds_tab(config: dict) -> None:
     updated = time.strftime("%d.%m.%Y %H:%M", time.localtime(path.stat().st_mtime))
     st.caption(f"📁 Salvat pe disc pe {updated} · apasă „Reîmprospătează” pentru date noi de pe site.")
     table = read_csv(path)
+    # Counts finished after the CSV was written (e.g. a stopped count) are only in the cache.
+    cached = load_scans_cache(Path(config["fonds_cache"]))
+    if cached and "cid" in table.columns:
+        from_cache = table["cid"].map(lambda cid: str(cached[cid]) if cid in cached else "")
+        if "scanned_records" in table.columns:
+            table["scanned_records"] = from_cache.where(from_cache != "", table["scanned_records"])
+        else:
+            table["scanned_records"] = from_cache
     has_scans = "scanned_records" in table.columns
     if has_scans and st.checkbox("Doar fondurile cu scanări", value=True, key="fonds_only_scans"):
         table = table[pd.to_numeric(table["scanned_records"], errors="coerce").fillna(0) > 0]

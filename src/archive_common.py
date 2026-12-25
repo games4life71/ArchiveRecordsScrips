@@ -1,5 +1,6 @@
 """Shared archive record model, URLs, HTTP requests and HTML helpers."""
 
+import http.client
 import re
 import time
 import urllib.parse
@@ -63,8 +64,11 @@ def get(url: str, ajax: bool = False) -> str:
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return response.read().decode("utf-8", errors="replace")
-        except OSError:
+        except (OSError, http.client.HTTPException) as error:
             if attempt == 2:
-                raise
+                # Callers handle OSError; a cut-off response is reported the same way.
+                if isinstance(error, OSError):
+                    raise
+                raise OSError(f"{type(error).__name__}: {error}") from error
             time.sleep(2 * (attempt + 1))
     raise AssertionError("unreachable")

@@ -31,6 +31,16 @@ def node(cid: int, title: str = "Name") -> str:
 
 
 class FondSearchTests(unittest.TestCase):
+    def test_cut_off_response_is_retried_then_reported_as_oserror(self):
+        import archive_common
+        import http.client
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"x")
+        with patch.object(archive_common.urllib.request, "urlopen", return_value=response) as opened, \
+                patch.object(archive_common.time, "sleep"):
+            with self.assertRaises(OSError):
+                archive_common.get("https://example.invalid")
+        self.assertEqual(opened.call_count, 3)
     def test_tree_title_skips_icon_link(self):
         result = archive.parse_node(node(1, "Mărășești-deces"), "1", "fond")
         self.assertEqual(result.title, "Mărășești-deces")

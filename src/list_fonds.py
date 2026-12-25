@@ -182,6 +182,9 @@ def count_scans(
                 problems.append(f"{fond.reference_code}: scans could not be counted: {outcome}")
             else:
                 counts[fond.cid] = outcome
+                if outcome:
+                    # Overwrites the progress line and stays in the log.
+                    print(f"\r✅ {fond.reference_code}: {outcome} scanned  {fond.title}", flush=True)
             with_scans = sum(1 for checked in with_code if counts.get(checked.cid))
             print(f"\r🖼️  Checked {done}/{len(to_check)} fonds, {with_scans} with scans", end="", flush=True)
     finally:
